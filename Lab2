@@ -1,0 +1,232 @@
+import tkinter as tk
+from tkinter import ttk
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+import os
+
+class SymulatorStacjiBazowej:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Symulator Stacji Bazowej (M/M/S/K)")
+        self.root.geometry("1100x700")
+
+        # Zmienne symulacyjne
+        self.S = tk.IntVar(value=5)          # Liczba kanałów
+        self.lam = tk.DoubleVar(value=0.5)   # Parametr lambda (Poissona)
+        self.N = tk.DoubleVar(value=10.0)    # Średnia długość rozmowy (Gauss)
+        self.sigma = tk.DoubleVar(value=2.0) # Odchylenie standardowe (Gauss)
+        self.min_time = tk.IntVar(value=2)   # Min długość rozmowy
+        self.max_time = tk.IntVar(value=30)  # Maks długość rozmowy
+        self.max_queue = tk.IntVar(value=10) # Długość kolejki
+        self.sim_time = tk.IntVar(value=100) # Czas symulacji
+
+        # Stan symulatora
+        self.current_time = 0
+        self.is_running = False
+        self.channels = []       # Pozostały czas obsługi dla każdego kanału
+        self.queue = []          # Lista oczekujących: [długość_rozmowy, czas_oczekiwania]
+        self.handled_calls = 0
+
+        # Zmienne do statystyk i wykresów
+        self.history_rho = []
+        self.history_q = []
+        self.history_w = []
+        self.history_t = []
+        self.total_wait_times = []
+
+        self.setup_ui()
+
+    def setup_ui(self):
+        # Panel Boczny (Parametry)
+        panel_param = tk.Frame(self.root, width=250, padx=10, pady=10)
+        panel_param.pack(side=tk.LEFT, fill=tk.Y)
+
+        tk.Label(panel_param, text="Parametry Symulacji", font=("Arial", 14, "bold")).pack(pady=10)
+
+        params = [
+            ("Liczba kanałów (S):", self.S),
+            ("Natężenie ruchu (λ):", self.lam),
+            ("Śr. długość rozmowy (N):", self.N),
+            ("Odchylenie stand. (σ):", self.sigma),
+            ("Min długość rozmowy:", self.min_time),
+            ("Maks długość rozmowy:", self.max_time),
+            ("Długość kolejki:", self.max_queue),
+            ("Czas symulacji (s):", self.sim_time)
+        ]
+
+        for text, var in params:
+            frame = tk.Frame(panel_param)
+            frame.pack(fill=tk.X, pady=2)
+            tk.Label(frame, text=text, width=20, anchor="w").pack(side=tk.LEFT)
+            tk.Entry(frame, textvariable=var, width=8).pack(side=tk.RIGHT)
+
+        self.btn_start = tk.Button(panel_param, text="Start Symulacji", command=self.start_simulation, bg="green", fg="white", font=("Arial", 12, "bold"))
+        self.btn_start.pack(pady=20, fill=tk.X)
+
+        # Kontrolki informacyjne
+        self.lbl_time = tk.Label(panel_param, text="Czas: 0 s", font=("Arial", 12))
+        self.lbl_time.pack(pady=5)
+        self.lbl_handled = tk.Label(panel_param, text="Obsłużone: 0", font=("Arial", 12))
+        self.lbl_handled.pack(pady=5)
+
+        # Panel Środkowy (Wizualizacja Kanałów)
+        self.panel_channels = tk.Frame(self.root, width=200, padx=10, pady=10, relief=tk.SUNKEN, bd=2)
+        self.panel_channels.pack(side=tk.LEFT, fill=tk.Y)
+        tk.Label(self.panel_channels, text="Kanały", font=("Arial", 12, "bold")).pack(pady=10)
+
+        self.channel_labels = []
+
+        # Panel Prawy (Wykresy)
+        self.panel_plots = tk.Frame(self.root)
+        self.panel_plots.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
+
+        self.fig, (self.ax_rho, self.ax_q, self.ax_w) = plt.subplots(3, 1, figsize=(6, 8))
+        self.fig.tight_layout(pad=3.0)
+        self.canvas = FigureCanvasTkAgg(self.fig, master=self.panel_plots)
+        self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+
+    def init_channels_ui(self):
+        for widget in self.panel_channels.winfo_children():
+            if isinstance(widget, tk.Label) and widget.cget("text") != "Kanały":
+                widget.destroy()
+
+        self.channel_labels = []
+        for i in range(self.S.get()):
+            lbl = tk.Label(self.panel_channels, text=f"Kanał {i+1}: Wolny", bg="lightgray", width=15, pady=5, relief=tk.RAISED)
+            lbl.pack(pady=2)
+            self.channel_labels.append(lbl)
+
+    def start_simulation(self):
+        if self.is_running: return
+        self.is_running = True
+        self.btn_start.config(state=tk.DISABLED)
+
+        self.current_time = 0
+        self.handled_calls = 0
+        self.channels = [0] * self.S.get()
+        self.queue = []
+        self.history_rho.clear()
+        self.history_q.clear()
+        self.history_w.clear()
+        self.history_t.clear()
+        self.total_wait_times.clear()
+
+        self.init_channels_ui()
+
+        # Generowanie przybyć i czasów rozmów
+        est_size = int(self.sim_time.get() * self.lam.get() * 2) + 50
+        inter_arrivals = np.random.exponential(scale=1.0/self.lam.get(), size=est_size)
+        self.arrival_times = np.cumsum(inter_arrivals)
+
+        durations = np.random.normal(loc=self.N.get(), scale=self.sigma.get(), size=est_size)
+        self.durations = np.clip(durations, self.min_time.get(), self.max_time.get()).astype(int)
+
+        self.call_idx = 0
+
+        # Zapis początkowy do pliku
+        with open("wyniki.txt", "w") as f:
+            f.write("--- Parametry Symulacji ---\n")
+            f.write(f"S={self.S.get()}, lambda={self.lam.get()}, N={self.N.get()}, sigma={self.sigma.get()}\n")
+            f.write("Czas\tRho(p)\tKolejka(Q)\tCzasOczek(W)\n")
+
+        # Uruchomienie pętli symulacji
+        self.root.after(100, self.simulation_step)
+
+    def simulation_step(self):
+        if self.current_time >= self.sim_time.get():
+            self.is_running = False
+            self.btn_start.config(state=tk.NORMAL)
+            tk.messagebox.showinfo("Koniec", "Symulacja zakończona. Wyniki zapisano w wyniki.txt")
+            return
+
+        # Zmniejsz czas w aktywnych kanałach
+        for i in range(self.S.get()):
+            if self.channels[i] > 0:
+                self.channels[i] -= 1
+                if self.channels[i] == 0:
+                    self.handled_calls += 1
+
+        # Przenieś z kolejki do kanałów, jeśli są wolne
+        while len(self.queue) > 0 and 0 in self.channels:
+            empty_idx = self.channels.index(0)
+            call_dur, wait_time = self.queue.pop(0)
+            self.channels[empty_idx] = call_dur
+            self.total_wait_times.append(wait_time)
+
+        # a. Pobierz k elementów (Zgłoszenia w tej sekundzie)
+        arriving_calls = []
+        while self.call_idx < len(self.arrival_times) and self.arrival_times[self.call_idx] < self.current_time + 1:
+            arriving_calls.append(self.durations[self.call_idx])
+            self.call_idx += 1
+
+        # b. Umieść k elementów w symulatorze
+        for call_dur in arriving_calls:
+            if 0 in self.channels:
+                empty_idx = self.channels.index(0)
+                self.channels[empty_idx] = call_dur
+                self.total_wait_times.append(0)
+            elif len(self.queue) < self.max_queue.get():
+                self.queue.append([call_dur, 0])
+
+
+
+        for q_item in self.queue:
+            q_item[1] += 1
+
+        # c. Policz p, Q, W
+        active_channels = sum(1 for c in self.channels if c > 0)
+        rho = active_channels / self.S.get() if self.S.get() > 0 else 0
+        q_len = len(self.queue)
+
+        # Srednia dla ostatnich 20 obsluzonych zgłoszeń (płynniejszy wykres)
+        avg_w = np.mean(self.total_wait_times[-20:]) if self.total_wait_times else 0
+
+        self.history_t.append(self.current_time)
+        self.history_rho.append(rho)
+        self.history_q.append(q_len)
+        self.history_w.append(avg_w)
+
+        # Zapis do pliku
+        with open("wyniki.txt", "a") as f:
+            f.write(f"{self.current_time}\t{rho:.2f}\t{q_len}\t{avg_w:.2f}\n")
+
+        # e. Wykonaj pozostałe czynności (aktualizacja GUI)
+        self.update_ui()
+
+        # d. Usunięcie wykonano implikując indeks `call_idx` idący do przodu
+
+        self.current_time += 1
+        self.root.after(100, self.simulation_step) # Kolejny krok za 100ms
+
+    def update_ui(self):
+        # Aktualizacja kontrolek
+        self.lbl_time.config(text=f"Czas: {self.current_time} s")
+        self.lbl_handled.config(text=f"Obsłużone: {self.handled_calls}")
+
+        for i in range(self.S.get()):
+            if self.channels[i] > 0:
+                self.channel_labels[i].config(text=f"Kanał {i+1}: {self.channels[i]}s", bg="lightgreen")
+            else:
+                self.channel_labels[i].config(text=f"Kanał {i+1}: Wolny", bg="lightgray")
+
+        # Aktualizacja wykresów
+        self.ax_rho.clear()
+        self.ax_rho.plot(self.history_t, self.history_rho, color='blue')
+        self.ax_rho.set_title("Intensywność ruchu (ρ)")
+        self.ax_rho.set_ylim([0, 1.1])
+
+        self.ax_q.clear()
+        self.ax_q.plot(self.history_t, self.history_q, color='orange')
+        self.ax_q.set_title("Średnia długość kolejki (Q)")
+
+        self.ax_w.clear()
+        self.ax_w.plot(self.history_t, self.history_w, color='green')
+        self.ax_w.set_title("Średni czas oczekiwania (W)")
+
+        self.canvas.draw()
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = SymulatorStacjiBazowej(root)
+    root.mainloop()
